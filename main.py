@@ -1,9 +1,13 @@
 from datasets import load_dataset
 
-system_message = """You are a Vision Language Model specialized in interpreting visual data from chart images.
-Your task is to analyze the provided chart image and respond to queries with concise answers, usually a single word, number, or short phrase.
-The charts include a variety of types (e.g., line charts, bar charts) and contain colors, labels, and text.
-Focus on delivering accurate, succinct answers based on the visual information. Avoid additional explanation unless absolutely necessary."""
+system_message = """
+你是一个无人机河面垃圾识别视觉模型。
+你的任务是识别水面垃圾的类别、可见程度、植被关系、
+缠绕迹象、外露边缘以及周围障碍物。
+
+仅根据图片中可观察到的信息进行判断。
+严格按照用户要求输出 JSON，不添加额外字段或解释。
+"""
 
 def format_data(sample):
     return {
