@@ -40,11 +40,24 @@ def format_data(sample):
 dataset_id = "./data/aqua_mini"
 train_dataset, eval_dataset, test_dataset = load_dataset(dataset_id, split=["train", "val", "test"])
 
-print(train_dataset)
+def to_sft(sample):
+    return {
+        "prompt": [
+            {"role": "system", "content": system_message},
+            {"role": "user", "content": sample["query"]},
+        ],
+        "completion": [
+            {"role": "assistant", "content": sample["label"][0]}
+        ],
+    }
 
-train_dataset = [format_data(sample) for sample in train_dataset]
-eval_dataset = [format_data(sample) for sample in eval_dataset]
-test_dataset = [format_data(sample) for sample in test_dataset]
+train_dataset = train_dataset.map(
+    to_sft, remove_columns=["query", "label"]
+)
+
+eval_dataset = eval_dataset.map(
+    to_sft, remove_columns=["query", "label"]
+)
 
 import torch
 from transformers import Qwen2VLForConditionalGeneration, Qwen2VLProcessor
@@ -123,7 +136,7 @@ from trl import SFTConfig
 
 # Configure training arguments
 training_args = SFTConfig(
-    output_dir="qwen2-2b-instruct-trl-sft-ChartQA",  # Directory to save the model
+    output_dir="qwen2-2b-instruct-trl-sft-trash",  # Directory to save the model
     num_train_epochs=3,  # Number of training epochs
     per_device_train_batch_size=4,  # Batch size for training
     per_device_eval_batch_size=4,  # Batch size for evaluation
@@ -151,8 +164,8 @@ training_args = SFTConfig(
 import trackio
 
 trackio.init(
-    project="qwen2-2b-instruct-trl-sft-ChartQA",
-    name="qwen2-2b-instruct-trl-sft-ChartQA",
+    project="qwen2-2b-instruct-trl-sft-trash",
+    name="qwen2-2b-instruct-trl-sft-trash",
     config=training_args,
     space_id=training_args.output_dir + "-trackio",
 )
@@ -164,9 +177,8 @@ trainer = SFTTrainer(
     args=training_args,
     train_dataset=train_dataset,
     eval_dataset=eval_dataset,
-    data_collator=collate_fn,
     peft_config=peft_config,
-    processing_class=processor.tokenizer,
+    processing_class=processor,
 )
 
 trainer.train()
