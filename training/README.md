@@ -13,6 +13,12 @@ python -m pip install torch==2.11.0 torchvision==0.26.0 --index-url https://down
 python -m pip install -r training/requirements-aqua.txt
 ```
 
+## 加载已发布模型并评估
+
+`python main.py` 默认加载 [LuxeCreed/Aqua-Qwen2-VL-2B-LoRA](https://huggingface.co/LuxeCreed/Aqua-Qwen2-VL-2B-LoRA) 的适配器，基座和图像处理器来自 `Qwen/Qwen2-VL-2B-Instruct`。脚本使用仓库自带的 12 条 Mini 测试数据，分别禁用和启用 LoRA 做推理，不进行训练。对比结果写入 `eval_results/`，下载缓存位于仓库内的 `.cache/huggingface/`。
+
+已有本地基座时，运行 `python main.py --base base_model` 即可复用它，仅从 Hugging Face 加载适配器。也可以用 `--adapter` 指定本地适配器目录。
+
 ## 用仓库自带的 Mini 数据试跑
 
 第一条命令只在 CPU 上抽查数据。第二条命令会将缺失的基座文件下载到 `base_model/` 并校验，已有完整基座时可以将 `--prepare-only` 换成 `--offline`。最后一条命令在 GPU 上训练一步并保存检查点。

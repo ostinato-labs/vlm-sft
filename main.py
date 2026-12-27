@@ -1,30 +1,27 @@
+import argparse
 import csv
 import json
 import re
+from contextlib import nullcontext
 from pathlib import Path
 
+import polars as pl
 import torch
-from datasets import Dataset, load_dataset
-from transformers import Qwen2VLForConditionalGeneration, Qwen2VLProcessor
-from trl.data_utils import prepare_multimodal_messages
+from peft import PeftModel
+from transformers import GenerationConfig, Qwen2VLForConditionalGeneration, Qwen2VLProcessor
+
+from training.train_vlm import SYSTEM as system_message, decode_row, prompt
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data" / "aqua_mini"
-CHECKPOINT = ROOT / "qwen2-2b-instruct-trl-sft-trash" / "checkpoint-9"
+BASE_MODEL = "Qwen/Qwen2-VL-2B-Instruct"
+ADAPTER_ID = "LuxeCreed/Aqua-Qwen2-VL-2B-LoRA"
+CACHE_DIR = ROOT / ".cache" / "huggingface"
 RESULTS_DIR = ROOT / "eval_results"
 MAX_NEW_TOKENS = 256
 FIELDS = (
     "category", "visibility", "vegetation", "wrap_sign", "exposed_edge", "near_structure"
 )
-
-system_message = """
-你是一个无人机河面垃圾识别视觉模型。
-你的任务是识别水面垃圾的类别、可见程度、植被关系、
-缠绕迹象、外露边缘以及周围障碍物。
-
-仅根据图片中可观察到的信息进行判断。
-严格按照用户要求输出 JSON，不添加额外字段或解释。
-"""
 
 
 def build_prompt(query):
@@ -44,6 +41,8 @@ def to_sft(sample):
 
 
 def load_training_data():
+    from datasets import load_dataset
+
     train, val = load_dataset(str(DATA_DIR), split=["train", "val"])
     return (
         train.map(to_sft, remove_columns=["query", "label"]),
@@ -53,20 +52,19 @@ def load_training_data():
 
 @torch.inference_mode()
 def generate_text_from_sample(model, processor, sample, max_new_tokens=MAX_NEW_TOKENS):
-    prompt = sample["prompt"] if "prompt" in sample else build_prompt(sample["query"])
-    messages = prepare_multimodal_messages(prompt, images=[sample["image"]])
-    inputs = processor.apply_chat_template(
-        messages,
-        tokenize=True,
-        add_generation_prompt=True,
-        return_dict=True,
-        return_tensors="pt",
+    text = prompt(processor, sample["query"])
+    inputs = processor(
+        text=[text], images=[sample["image"]], add_special_tokens=False,
+        images_kwargs={"max_pixels": 392**2}, return_tensors="pt",
     ).to(model.device)
-
+    inputs["pixel_values"] = inputs.pixel_values.to(model.dtype)
+    tokenizer = processor.tokenizer
+    generation = GenerationConfig(
+        do_sample=False, num_beams=1, use_cache=True, pad_token_id=tokenizer.pad_token_id,
+        eos_token_id=[tokenizer.convert_tokens_to_ids("<|im_end|>"), tokenizer.pad_token_id],
+    )
     generated_ids = model.generate(
-        **inputs,
-        max_new_tokens=max_new_tokens,
-        do_sample=False,
+        **inputs, max_new_tokens=max_new_tokens, generation_config=generation,
     )
     answer_ids = generated_ids[:, inputs["input_ids"].shape[1]:]
     return processor.batch_decode(
@@ -141,7 +139,7 @@ def summarize(rows, metric):
     return stats
 
 
-def report_results(rows, base):
+def report_results(rows, base, adapter):
     stats = []
     totals = {}
     for metric, title in (("field_correct", "逐字段对比（含未闭合 JSON 开头的完整字段）"),
@@ -173,7 +171,7 @@ def report_results(rows, base):
         writer.writeheader()
         writer.writerows(stats)
     report = {
-        "base_model": base, "adapter": str(CHECKPOINT.relative_to(ROOT)),
+        "base_model": base, "adapter": str(adapter),
         "split": "test", "system_message": system_message,
         "do_sample": False, "max_new_tokens": MAX_NEW_TOKENS,
         "parsed_json_count": parsed, "totals": totals,
@@ -185,45 +183,55 @@ def report_results(rows, base):
     print(f"对比结果已保存到 {RESULTS_DIR}")
 
 
-def compare():
-    test = Dataset.from_parquet(str(DATA_DIR / "test.parquet"), split="test")
+def load_for_inference(base, adapter):
+    # The Hub repo contains only LoRA weights. Both the processor and backbone come from Qwen.
+    processor = Qwen2VLProcessor.from_pretrained(base, cache_dir=CACHE_DIR, use_fast=True)
+    backbone = Qwen2VLForConditionalGeneration.from_pretrained(
+        base, cache_dir=CACHE_DIR, device_map="auto", dtype=torch.bfloat16,
+        attn_implementation="sdpa", use_safetensors=True,
+    )
+    model = PeftModel.from_pretrained(
+        backbone, adapter, cache_dir=CACHE_DIR, is_trainable=False,
+    ).eval()
+    return model, processor
+
+
+def compare(base=BASE_MODEL, adapter=ADAPTER_ID):
+    test = pl.read_parquet(DATA_DIR / "test.parquet", columns=["image", "query", "label"])
     if not len(test):
         raise ValueError("测试集为空")
-    processor = Qwen2VLProcessor.from_pretrained(CHECKPOINT)
-    # checkpoint-9 为 LoRA，Transformers 会一并加载 adapter_config 中指定的基座。
-    model = Qwen2VLForConditionalGeneration.from_pretrained(
-        str(CHECKPOINT), device_map="auto", dtype=torch.bfloat16
-    ).eval()
-    adapter = json.loads((CHECKPOINT / "adapter_config.json").read_text(encoding="utf-8"))
-    base = adapter["base_model_name_or_path"]
-    print(f"基座 {base} | LoRA {CHECKPOINT.name} | {model.device} | {len(test)} 条测试数据")
+    model, processor = load_for_inference(base, adapter)
+    print(f"基座 {base} | LoRA {adapter} | {model.device} | {len(test)} 条测试数据")
     rows = []
-    for index, sample in enumerate(test):
-        reference = json.loads(sample["label"][0])
+    images = []
+    for index in range(len(test)):
+        image, query, label = decode_row(test, index)
+        reference = json.loads(label)
         if set(reference) != set(FIELDS):
             raise ValueError(f"测试集第 {index} 行的参考答案字段不完整")
-        rows.append({"index": index, "query": sample["query"], "reference": reference})
+        rows.append({"index": index, "query": query, "reference": reference})
+        images.append(image)
 
     # 两轮使用相同图片、提示词、解码参数和权重精度，仅切换 LoRA。
     for key, title in (("before", "微调前"), ("after", "微调后")):
-        if key == "before":
-            model.disable_adapters()
-        else:
-            model.enable_adapters()
-        model.eval()
-        for row, sample in zip(rows, test, strict=True):
-            inputs = {"image": sample["image"], "query": sample["query"]}
-            text = generate_text_from_sample(model, processor, inputs)
-            result = score_prediction(text, row["reference"])
-            row[key] = result
-            hits = sum(result["field_correct"].values())
-            print(f"{title} {row['index'] + 1:2}/{len(rows)}  {hits}/{len(FIELDS)} 字段匹配", flush=True)
+        with model.disable_adapter() if key == "before" else nullcontext():
+            for row, image in zip(rows, images, strict=True):
+                inputs = {"image": image, "query": row["query"]}
+                text = generate_text_from_sample(model, processor, inputs)
+                result = score_prediction(text, row["reference"])
+                row[key] = result
+                hits = sum(result["field_correct"].values())
+                print(f"{title} {row['index'] + 1:2}/{len(rows)}  {hits}/{len(FIELDS)} 字段匹配", flush=True)
 
-    report_results(rows, base)
+    report_results(rows, base, adapter)
 
 
 if __name__ == "__main__":
-    compare()
+    parser = argparse.ArgumentParser(description="在 Aqua Mini 上对比基座与 LoRA 的六字段输出")
+    parser.add_argument("--base", default=BASE_MODEL, help="基座模型 ID 或本地目录")
+    parser.add_argument("--adapter", default=ADAPTER_ID, help="LoRA 模型 ID 或本地目录")
+    args = parser.parse_args()
+    compare(args.base, args.adapter)
 
 
 # train_dataset, eval_dataset = load_training_data()
