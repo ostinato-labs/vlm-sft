@@ -1,2 +1,37 @@
 qwen2-2b-instruct-trl-sft-trash
 eval_results
+
+# Base models, LoRA adapters and checkpoints
+base_model/
+models/
+weights/
+Qwen2-VL-2B-Instruct/
+# LoRA on Hugging Face — https://huggingface.co/LuxeCreed/Aqua-Qwen2-VL-2B-LoRA
+Aqua-Qwen2-VL-2B-LoRA/
+hf-release/
+checkpoints/
+checkpoint-*/
+.checkpoint-*.tmp-*/
+*.safetensors
+*.safetensors.index.json
+pytorch_model*.bin
+adapter_model.bin
+adapter_config.json
+*.pt
+*.pth
+
+# Local data and experiment outputs. Keep the tracked Aqua Mini sample.
+data/aqua/
+Multi-Task UAV Dataset for Floating Plastic Waste*.zip
+runs/
+outputs/
+*.log
+
+# Python environment and local caches
+runtime/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.cache/
+.env
